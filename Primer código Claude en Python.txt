@@ -1,0 +1,395 @@
+""" Primer código Claude en Python
+=============================================================
+  Prototipo Wearable - Medición de Ángulo de Rodilla
+  Plataforma : ESP32 + MicroPython
+  Sensores   : 2x BNO086 (Adafruit) vía I2C
+  Extras     : BLE (notify), Media móvil simple
+=============================================================
+
+  ORIENTACIÓN DE SENSORES (cara frontal de la pierna):
+    · Eje Z  → adelante (dirección de marcha)
+    · Eje X  → lateral  (medial/lateral)
+    · Eje Y  → arriba   (proximal)
+
+  ÁNGULOS:
+    · Flexión/Extensión → eje X (Swing-Twist + Euler ZXY)
+    · Valgo/Varo        → eje Y (Swing-Twist + Euler ZXY)
+
+  CONEXIONES I2C:
+    BNO086 MUSLO       → 0x4A  (ADR a GND)
+    BNO086 PANTORRILLA → 0x4B  (ADR a 3.3V)
+    SDA → GPIO 21  |  SCL → GPIO 22
+
+  BLE:
+    Servicio  : 12345678-1234-1234-1234-123456789abc
+    Característica NOTIFY: envía JSON cada muestra
+    Conectate con cualquier app BLE (nRF Connect, LightBlue, etc.)
+    o con tu futura API Python/JS.
+
+  FILTRO:
+    Media móvil simple de tamaño configurable (WINDOW_SIZE).
+    Se aplica por separado a flex y valgo antes de clasificar.
+=============================================================
+"""
+
+import time
+import math
+import json
+import struct
+from machine import I2C, Pin
+from collections import deque
+import bluetooth
+
+try:
+    from adafruit_bno08x import BNO_REPORT_ROTATION_VECTOR
+    from adafruit_bno08x.i2c import BNO08X_I2C
+except ImportError:
+    raise ImportError(
+        "Instalar con: import mip; mip.install('adafruit_bno08x')"
+    )
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  CONFIGURACIÓN
+# ─────────────────────────────────────────────────────────────────────────────
+I2C_SCL_PIN    = 22
+I2C_SDA_PIN    = 21
+I2C_FREQ       = 400_000
+
+ADDR_MUSLO     = 0x4A
+ADDR_PANTORR   = 0x4B
+
+SAMPLE_RATE_MS = 50        # ~20 Hz
+WINDOW_SIZE    = 8         # muestras para la media móvil (aumentar = más suave)
+
+FLEX_MAX_ALERT = 140.0     # ° → alerta hiperflexión
+VALG_MAX_ALERT =  15.0     # ° → alerta valgo/varo severo
+
+# ── UUIDs BLE ────────────────────────────────────────────────────────────────
+_UUID_SVC  = bluetooth.UUID("12345678-1234-1234-1234-123456789abc")
+_UUID_CHAR = bluetooth.UUID("12345678-1234-1234-1234-123456789abd")
+
+_FLAG_NOTIFY = bluetooth.FLAG_NOTIFY | bluetooth.FLAG_READ
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  MEDIA MÓVIL SIMPLE
+# ─────────────────────────────────────────────────────────────────────────────
+
+class MovingAverage:
+    """Buffer circular de tamaño fijo. Devuelve el promedio de los últimos n valores."""
+    def __init__(self, size):
+        self._buf  = deque((), size)
+        self._size = size
+        self._sum  = 0.0
+
+    def update(self, value):
+        if len(self._buf) == self._size:
+            self._sum -= self._buf[0]
+        self._buf.append(value)
+        self._sum += value
+        return self._sum / len(self._buf)
+
+    def ready(self):
+        """True cuando el buffer ya está lleno (primeras n muestras son 'calentamiento')."""
+        return len(self._buf) == self._size
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  BLE
+# ─────────────────────────────────────────────────────────────────────────────
+
+class KneeBLE:
+    """
+    Servidor BLE mínimo con una característica NOTIFY.
+    Envía un JSON con cada medición al cliente conectado.
+
+    Formato JSON enviado:
+    {
+      "ms":    12345,
+      "fq":    45.2,    <- flexión  método cuaternión (°)
+      "vq":    -3.1,    <- valgo    método cuaternión (°)
+      "fe":    44.8,    <- flexión  método Euler      (°)
+      "ve":    -3.0,    <- valgo    método Euler      (°)
+      "fqf":   45.0,    <- flexión  filtrada          (°)
+      "vqf":   -3.0,    <- valgo    filtrada          (°)
+      "cf":    "Flexion moderada",
+      "cv":    "Neutro"
+    }
+    """
+    def __init__(self):
+        self._ble      = bluetooth.BLE()
+        self._ble.active(True)
+        self._ble.irq(self._irq)
+        self._conn     = None
+        self._handle   = None
+        self._register()
+        self._advertise()
+        print("  BLE activo. Dispositivo: 'KneeWearable'")
+        print("  Esperando conexion...\n")
+
+    def _register(self):
+        char  = (_UUID_CHAR, _FLAG_NOTIFY)
+        svc   = (_UUID_SVC, (char,))
+        ((self._handle,),) = self._ble.gatts_register_services((svc,))
+
+    def _advertise(self):
+        name    = b"KneeWearable"
+        payload = (
+            b"\x02\x01\x06"                          # flags
+            + bytes([len(name) + 1, 0x09]) + name    # nombre completo
+        )
+        self._ble.gap_advertise(100_000, adv_data=payload)
+
+    def _irq(self, event, data):
+        _IRQ_CONNECT    = 1
+        _IRQ_DISCONNECT = 2
+        if event == _IRQ_CONNECT:
+            conn_handle, _, _ = data
+            self._conn = conn_handle
+            print("  ** BLE: cliente conectado (handle={}) **".format(conn_handle))
+        elif event == _IRQ_DISCONNECT:
+            self._conn = None
+            print("  ** BLE: cliente desconectado, re-anunciando... **")
+            self._advertise()
+
+    def connected(self):
+        return self._conn is not None
+
+    def notify(self, payload: dict):
+        """Serializa el dict como JSON y lo envía por NOTIFY (max ~512 bytes)."""
+        if self._conn is None:
+            return
+        try:
+            msg = json.dumps(payload)
+            # BLE ATT MTU estándar = 23 bytes → con negociación llega a 512
+            # Si el JSON supera 512 bytes, truncamos campos menos prioritarios
+            if len(msg) > 490:
+                short = {k: payload[k] for k in ("ms","fqf","vqf","cf","cv")}
+                msg   = json.dumps(short)
+            self._ble.gatts_notify(self._conn, self._handle, msg.encode())
+        except Exception as e:
+            print("  BLE notify error: {}".format(e))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  MATEMÁTICA DE CUATERNIONES
+# ─────────────────────────────────────────────────────────────────────────────
+
+def q_norm(q):
+    w,x,y,z = q
+    n = math.sqrt(w*w+x*x+y*y+z*z)
+    if n < 1e-10: return (1.,0.,0.,0.)
+    return (w/n, x/n, y/n, z/n)
+
+def q_conj(q):
+    w,x,y,z = q
+    return (w,-x,-y,-z)
+
+def q_mul(a,b):
+    w1,x1,y1,z1 = a
+    w2,x2,y2,z2 = b
+    return (
+        w1*w2-x1*x2-y1*y2-z1*z2,
+        w1*x2+x1*w2+y1*z2-z1*y2,
+        w1*y2-x1*z2+y1*w2+z1*x2,
+        w1*z2+x1*y2-y1*x2+z1*w2,
+    )
+
+def q_to_euler_zxy(q):
+    """
+    Euler ZXY → (roll_x, pitch_y, yaw_z) en grados.
+    Con Z frontal: roll=flexión, pitch=valgo/varo.
+    """
+    w,x,y,z = q_norm(q)
+    sin_r = max(-1., min(1., 2.*(w*x+y*z)))
+    roll  = math.degrees(math.asin(sin_r))
+    pitch = math.degrees(math.atan2(2.*(w*y-z*x), 1.-2.*(y*y+x*x)))
+    yaw   = math.degrees(math.atan2(2.*(w*z-x*y), 1.-2.*(z*z+x*x)))
+    return roll, pitch, yaw
+
+def q_swing_angles(q_rel):
+    """
+    Descomposición Swing-Twist sobre ejes X (flexión) e Y (valgo/varo).
+    Retorna (flex_deg, valgus_deg) con signo.
+    """
+    w,x,y,z = q_norm(q_rel)
+
+    # Twist X → flexión
+    tx = math.sqrt(w*w+x*x)
+    if tx < 1e-10:
+        twist_x = (1.,0.,0.,0.)
+    else:
+        twist_x = (w/tx, x/tx, 0., 0.)
+    swing = q_mul(q_rel, q_conj(twist_x))
+
+    wtx      = max(-1., min(1., twist_x[0]))
+    flex_deg = math.copysign(math.degrees(2.*math.acos(abs(wtx))), twist_x[1])
+
+    # Twist Y del swing restante → valgo/varo
+    ws,xs,ys,zs = q_norm(swing)
+    ty = math.sqrt(ws*ws+ys*ys)
+    if ty < 1e-10:
+        twist_y = (1.,0.,0.,0.)
+    else:
+        twist_y = (ws/ty, 0., ys/ty, 0.)
+
+    wty      = max(-1., min(1., twist_y[0]))
+    valg_deg = math.copysign(math.degrees(2.*math.acos(abs(wty))), twist_y[2])
+
+    return flex_deg, valg_deg
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  HARDWARE
+# ─────────────────────────────────────────────────────────────────────────────
+
+def init_sensors():
+    print("Iniciando I2C...")
+    i2c  = I2C(0, scl=Pin(I2C_SCL_PIN), sda=Pin(I2C_SDA_PIN), freq=I2C_FREQ)
+    devs = i2c.scan()
+    print("  Detectados: {}".format([hex(d) for d in devs]))
+    if ADDR_MUSLO   not in devs: raise OSError("BNO086 MUSLO no encontrado")
+    if ADDR_PANTORR not in devs: raise OSError("BNO086 PANTORRILLA no encontrada")
+
+    s_m = BNO08X_I2C(i2c, address=ADDR_MUSLO);   s_m.enable_feature(BNO_REPORT_ROTATION_VECTOR)
+    s_p = BNO08X_I2C(i2c, address=ADDR_PANTORR); s_p.enable_feature(BNO_REPORT_ROTATION_VECTOR)
+    print("  Sensores OK.\n")
+    return s_m, s_p
+
+def leer_q(sensor, nombre):
+    try:
+        i,j,k,real = sensor.quaternion
+        return q_norm((real,i,j,k))
+    except Exception as e:
+        print("  Error {}: {}".format(nombre,e))
+        return None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  CALIBRACIÓN
+# ─────────────────────────────────────────────────────────────────────────────
+
+def calibrar(s_m, s_p, n=60):
+    print("="*56)
+    print("  CALIBRACION")
+    print("  Extiende la pierna en posicion neutra (0 grados).")
+    print("  Comenzando en 3 segundos...")
+    time.sleep(3)
+    acum=[0.]*4; cnt=0
+    for _ in range(n):
+        qm=leer_q(s_m,"MUSLO"); qp=leer_q(s_p,"PANTORRILLA")
+        if qm and qp:
+            qr=q_mul(q_conj(qm),qp)
+            for i in range(4): acum[i]+=qr[i]
+            cnt+=1
+        time.sleep_ms(20)
+    if cnt==0:
+        print("  FALLO calibracion. Usando identidad.")
+        return (1.,0.,0.,0.)
+    qoff=q_norm(tuple(v/cnt for v in acum))
+    print("  Offset: w={:.4f} x={:.4f} y={:.4f} z={:.4f}".format(*qoff))
+    print("="*56)
+    return qoff
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  CLASIFICADORES CLÍNICOS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def clasif_flex(f):
+    a=abs(f)
+    if a<5:   return "Extension completa"
+    if a<30:  return "Flexion minima"
+    if a<60:  return "Flexion leve"
+    if a<90:  return "Flexion moderada"
+    if a<120: return "Flexion profunda"
+    return "HIPERFLEXION"
+
+def clasif_valg(v):
+    a=abs(v)
+    if a<3: return "Neutro"
+    if v>0: return "Valgo leve" if a<10 else ("Valgo moderado" if a<15 else "VALGO SEVERO")
+    else:   return "Varo leve"  if a<10 else ("Varo moderado"  if a<15 else "VARO SEVERO")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  BUCLE PRINCIPAL
+# ─────────────────────────────────────────────────────────────────────────────
+
+def main():
+    print("\n  Wearable Rodilla | ESP32 + 2x BNO086 | BLE + Filtro")
+    print("="*56)
+
+    # Hardware
+    s_m, s_p = init_sensors()
+
+    # BLE
+    ble = KneeBLE()
+
+    # Calibración (puede hacerse antes o después de que el cliente BLE conecte)
+    qoff   = calibrar(s_m, s_p)
+    qoff_c = q_conj(qoff)
+
+    # Filtros de media móvil — uno por canal
+    maf_flex = MovingAverage(WINDOW_SIZE)
+    maf_valg = MovingAverage(WINDOW_SIZE)
+
+    print("\n  Midiendo... (Ctrl+C para detener)")
+    print("  {:>9} {:>8} {:>8} {:>8} {:>8}  Clasificacion".format(
+          "ms","Fq(°)","Vq(°)","Ff(°)","Vf(°)"))
+    print("  "+"-"*72)
+
+    t0 = time.ticks_ms()
+    try:
+        while True:
+            ms = time.ticks_diff(time.ticks_ms(), t0)
+
+            qm = leer_q(s_m, "MUSLO")
+            qp = leer_q(s_p, "PANTORRILLA")
+            if qm is None or qp is None:
+                time.sleep_ms(SAMPLE_RATE_MS)
+                continue
+
+            # ── Rotación relativa corregida ───────────────────────────────
+            q_rel  = q_mul(q_conj(qm), qp)
+            q_corr = q_mul(qoff_c, q_rel)
+
+            # ── Método 1: Swing-Twist (cuaternión) ───────────────────────
+            flex_q, valg_q = q_swing_angles(q_corr)
+
+            # ── Método 2: Euler ZXY ───────────────────────────────────────
+            flex_e, valg_e, _ = q_to_euler_zxy(q_corr)
+
+            # ── Filtro: media móvil sobre canal cuaternión ────────────────
+            flex_f = maf_flex.update(flex_q)
+            valg_f = maf_valg.update(valg_q)
+
+            # ── Clasificación (sobre valores filtrados) ───────────────────
+            cf = clasif_flex(flex_f)
+            cv = clasif_valg(valg_f)
+
+            # ── Consola ───────────────────────────────────────────────────
+            print("  {:>9} {:>+7.2f}  {:>+7.2f}  {:>+7.2f}  {:>+7.2f}  {} | {}".format(
+                ms, flex_q, valg_q, flex_f, valg_f, cf, cv))
+
+            # ── BLE notify ───────────────────────────────────────────────
+            ble.notify({
+                "ms":  ms,
+                "fq":  round(flex_q, 2),
+                "vq":  round(valg_q, 2),
+                "fe":  round(flex_e, 2),
+                "ve":  round(valg_e, 2),
+                "fqf": round(flex_f, 2),
+                "vqf": round(valg_f, 2),
+                "cf":  cf,
+                "cv":  cv,
+            })
+
+            time.sleep_ms(SAMPLE_RATE_MS)
+
+    except KeyboardInterrupt:
+        print("\n  Medicion detenida.")
+
+# ─────────────────────────────────────────────────────────────────────────────
+if __name__ == "__main__":
+    main()
